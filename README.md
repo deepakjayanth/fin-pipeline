@@ -488,6 +488,8 @@ The ingestion block connects to Finnhub over a websocket, subscribes to configur
 - Finnhub websocket endpoint: `wss://ws.finnhub.io`
 - Realtime `trade` messages for the configured symbols
 
+Finnhub only sends and stores rows when an actual trade event arrives for a subscribed symbol. Seeing `Subscribed to AAPL`, `Subscribed to MSFT`, and `Subscribed to AMZN` followed by only `MSFT` trade rows means the websocket subscription is active, but Finnhub has not sent trade events for the other symbols during that interval. The ingestion block prints a periodic idle-symbol reminder so this provider-side silence is visible in the console.
+
 ### Data Store Format
 
 The long-running ingestion process stores data as append-only JSON Lines (`.jsonl`). JSONL was selected because each websocket event can be flushed as one durable line without rewriting a large file. The layout is partitioned by UTC trade date and symbol:
@@ -534,6 +536,7 @@ FINNHUB_PING_INTERVAL_SECONDS=30
 FINNHUB_PING_TIMEOUT_SECONDS=10
 FINNHUB_INITIAL_BACKOFF_SECONDS=10
 FINNHUB_MAX_BACKOFF_SECONDS=300
+FINNHUB_IDLE_SYMBOL_WARNING_SECONDS=60
 ```
 
 ### Setup
