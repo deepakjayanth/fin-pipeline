@@ -470,3 +470,91 @@ The pipeline provides a fully automated investment analytics platform that:
 - Ranks stocks using quantitative metrics
 - Delivers actionable insights through dashboards
 - Demonstrates modern data engineering best practices using Spark, Iceberg, orchestration, data quality, and analytics
+
+---
+
+# Current Implementation
+
+The repository currently includes one runnable pipeline program, `myprogram.py`, with the ingestion block implemented against Finnhub.
+
+## Finnhub Ingestion Block
+
+### Purpose
+
+The ingestion block collects raw company and financial fundamentals from Finnhub and writes source-shaped raw files that later pipeline stages can transform into lakehouse tables.
+
+### Data Source
+
+- Finnhub company profile endpoint
+- Finnhub basic financials endpoint
+- Finnhub reported financials endpoint
+
+### Data Written
+
+By default, files are written under `data/raw/finnhub/`:
+
+```text
+data/raw/finnhub/
+├── manifest.json
+└── <SYMBOL>/
+    ├── company_profile.jsonl
+    ├── financial_ratios.jsonl
+    └── financial_statements.jsonl
+```
+
+Each output record includes ingestion metadata such as `symbol`, `source`, and `ingested_at`.
+
+### Setup
+
+Install dependencies:
+
+```bash
+pip install -r requirements.txt
+```
+
+Create a `.env` file or pass an env file with `--env-file`:
+
+```bash
+FINNHUB_API_KEY=your_finnhub_api_key
+```
+
+### Run
+
+Run the ingestion block with the required pipeline selector:
+
+```bash
+python myprogram.py --run-pipeline ingestion
+```
+
+Run ingestion for specific symbols:
+
+```bash
+python myprogram.py --run-pipeline ingestion --symbols AAPL,MSFT,NVDA
+```
+
+Write raw output to a custom directory:
+
+```bash
+python myprogram.py --run-pipeline ingestion --symbols AAPL --output-dir /tmp/finnhub_raw
+```
+
+Use an explicit dotenv file:
+
+```bash
+python myprogram.py --run-pipeline ingestion --env-file env.txt
+```
+
+### CLI Options
+
+```text
+--run-pipeline ingestion       Selects the ingestion block.
+--symbols AAPL,MSFT            Comma-separated symbols to ingest.
+--output-dir data/raw/finnhub  Raw output directory.
+--years 5                      Number of recent reported-financial years.
+--frequency annual             Finnhub financial frequency: annual or quarterly.
+--env-file env.txt             Optional dotenv file with FINNHUB_API_KEY.
+```
+
+## Code Organization
+
+The project follows the requirement that each pipeline block has one Python program. The ingestion block is modularized inside `myprogram.py` using small classes for configuration, Finnhub extraction, transformation, file writing, and orchestration.
