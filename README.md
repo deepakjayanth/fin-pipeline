@@ -475,34 +475,66 @@ The pipeline provides a fully automated investment analytics platform that:
 
 # Current Implementation
 
-The repository currently includes one runnable pipeline program, `myprogram.py`, with the ingestion block implemented against Finnhub.
+The repository includes one runnable entry point, `myprogram.py`, and the ingestion implementation is modularized by block under the `pipeline/` package.
 
-## Finnhub Ingestion Block
+## Finnhub Realtime Ingestion Block
 
 ### Purpose
 
-The ingestion block collects raw company and financial fundamentals from Finnhub and writes source-shaped raw files that later pipeline stages can transform into lakehouse tables.
+The ingestion block connects to Finnhub over a websocket, subscribes to configured stock symbols, normalizes realtime trade messages, and persists every trade event for downstream lakehouse processing.
 
 ### Data Source
 
-- Finnhub company profile endpoint
-- Finnhub basic financials endpoint
-- Finnhub reported financials endpoint
+- Finnhub websocket endpoint: `wss://ws.finnhub.io`
+- Realtime `trade` messages for the configured symbols
 
-### Data Written
+### Data Store Format
 
-By default, files are written under `data/raw/finnhub/`:
+The long-running ingestion process stores data as append-only JSON Lines (`.jsonl`). JSONL was selected because each websocket event can be flushed as one durable line without rewriting a large file. The layout is partitioned by UTC trade date and symbol:
 
 ```text
-data/raw/finnhub/
-├── manifest.json
-└── <SYMBOL>/
-    ├── company_profile.jsonl
-    ├── financial_ratios.jsonl
-    └── financial_statements.jsonl
+data/raw/finnhub/trades/
+└── date=YYYY-MM-DD/
+    └── symbol=<SYMBOL>/
+        └── trades.jsonl
 ```
 
-Each output record includes ingestion metadata such as `symbol`, `source`, and `ingested_at`.
+Each trade record includes:
+
+- `source`
+- `symbol`
+- `price`
+- `volume`
+- `conditions`
+- `finnhub_timestamp_ms`
+- `trade_timestamp_utc`
+- `ingested_at_utc`
+
+This format is easy to append from a single long-running process and easy to load later into Bronze/Silver lakehouse tables.
+
+### Error Handling and Backoff
+
+If the websocket fails or closes, the ingestion block reconnects using exponential backoff:
+
+```text
+10 seconds -> 20 seconds -> 40 seconds -> ... -> 300 seconds maximum
+```
+
+If failures persist through the maximum 300-second interval, the program terminates instead of retrying forever.
+
+### Configuration
+
+All runtime variables that normally change by environment are externalized in `env.txt`:
+
+```bash
+FINNHUB_API_KEY=your_finnhub_api_key
+FINNHUB_SYMBOLS=AAPL,MSFT,AMZN
+FINNHUB_OUTPUT_DIR=data/raw/finnhub/trades
+FINNHUB_PING_INTERVAL_SECONDS=30
+FINNHUB_PING_TIMEOUT_SECONDS=10
+FINNHUB_INITIAL_BACKOFF_SECONDS=10
+FINNHUB_MAX_BACKOFF_SECONDS=300
+```
 
 ### Setup
 
@@ -512,30 +544,14 @@ Install dependencies:
 pip install -r requirements.txt
 ```
 
-Create a `.env` file or pass an env file with `--env-file`:
-
-```bash
-FINNHUB_API_KEY=your_finnhub_api_key
-```
+Edit `env.txt` and set `FINNHUB_API_KEY` to a valid Finnhub API key.
 
 ### Run
 
-Run the ingestion block with the required pipeline selector:
+Run the realtime ingestion block:
 
 ```bash
 python myprogram.py --run-pipeline ingestion
-```
-
-Run ingestion for specific symbols:
-
-```bash
-python myprogram.py --run-pipeline ingestion --symbols AAPL,MSFT,NVDA
-```
-
-Write raw output to a custom directory:
-
-```bash
-python myprogram.py --run-pipeline ingestion --symbols AAPL --output-dir /tmp/finnhub_raw
 ```
 
 Use an explicit dotenv file:
@@ -548,13 +564,18 @@ python myprogram.py --run-pipeline ingestion --env-file env.txt
 
 ```text
 --run-pipeline ingestion       Selects the ingestion block.
---symbols AAPL,MSFT            Comma-separated symbols to ingest.
---output-dir data/raw/finnhub  Raw output directory.
---years 5                      Number of recent reported-financial years.
---frequency annual             Finnhub financial frequency: annual or quarterly.
---env-file env.txt             Optional dotenv file with FINNHUB_API_KEY.
+--env-file env.txt             Dotenv file with FINNHUB_API_KEY and ingestion settings.
 ```
 
 ## Code Organization
 
-The project follows the requirement that each pipeline block has one Python program. The ingestion block is modularized inside `myprogram.py` using small classes for configuration, Finnhub extraction, transformation, file writing, and orchestration.
+The project follows a modular block-level structure:
+
+```text
+myprogram.py              CLI entry point
+pipeline/
+├── __init__.py           Pipeline package marker
+├── config.py             Environment loading and ingestion configuration
+├── ingestion.py          Finnhub websocket block and retry policy
+└── storage.py            Append-only JSONL trade store
+```

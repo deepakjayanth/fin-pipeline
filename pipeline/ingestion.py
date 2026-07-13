@@ -1,0 +1,169 @@
+"""Realtime Finnhub websocket ingestion block."""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import datetime, timezone
+from typing import Any
+
+from typing import TYPE_CHECKING
+
+from pipeline.config import IngestionConfig
+from pipeline.storage import JsonlTradeStore
+
+if TYPE_CHECKING:
+    import websocket
+
+
+class BackoffTerminatedError(RuntimeError):
+    """Raised when a persistent websocket failure exceeds the retry budget."""
+
+
+class ExponentialBackoff:
+    """Track retry delays from an initial value up to a maximum."""
+
+    def __init__(self, initial_seconds: int = 10, max_seconds: int = 300) -> None:
+        self.initial_seconds = initial_seconds
+        self.max_seconds = max_seconds
+        self.current_seconds = initial_seconds
+        self._max_delay_was_used = False
+
+    def reset(self) -> None:
+        self.current_seconds = self.initial_seconds
+        self._max_delay_was_used = False
+
+    def next_delay(self) -> int:
+        if self.current_seconds >= self.max_seconds and self._max_delay_was_used:
+            raise BackoffTerminatedError(
+                "Persistent error exceeded the maximum backoff interval of "
+                f"{self.max_seconds} seconds."
+            )
+        delay = self.current_seconds
+        self._max_delay_was_used = delay >= self.max_seconds
+        self.current_seconds = min(self.current_seconds * 2, self.max_seconds)
+        return delay
+
+
+def timestamp_from_ms(timestamp_ms: int) -> str:
+    """Convert a Finnhub Unix-millisecond timestamp to UTC ISO-8601."""
+
+    return datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc).isoformat()
+
+
+class FinnhubRealtimeIngestion:
+    """Subscribe to Finnhub trades and persist normalized events."""
+
+    def __init__(self, config: IngestionConfig, store: JsonlTradeStore | None = None) -> None:
+        self.config = config
+        self.store = store or JsonlTradeStore(config.output_dir)
+        self._received_messages = 0
+        self._last_error: object | None = None
+
+    def run(self) -> None:
+        """Run the websocket forever unless interrupted or failures persist."""
+
+        try:
+            import websocket
+        except ImportError as exc:  # pragma: no cover - dependency guard
+            raise RuntimeError(
+                "Missing dependency 'websocket-client'. Install dependencies with "
+                "`pip install -r requirements.txt`."
+            ) from exc
+
+        websocket_url = f"wss://ws.finnhub.io?token={self.config.api_key}"
+        backoff = ExponentialBackoff(
+            initial_seconds=self.config.initial_backoff_seconds,
+            max_seconds=self.config.max_backoff_seconds,
+        )
+
+        while True:
+            previous_messages = self._received_messages
+            self._last_error = None
+            ws = websocket.WebSocketApp(
+                websocket_url,
+                on_open=self._on_open,
+                on_message=self._on_message,
+                on_error=self._on_error,
+                on_close=self._on_close,
+            )
+
+            try:
+                ws.run_forever(
+                    ping_interval=self.config.ping_interval_seconds,
+                    ping_timeout=self.config.ping_timeout_seconds,
+                )
+            except KeyboardInterrupt:
+                print("\nStopping Finnhub stream.")
+                ws.close()
+                return
+            except Exception as exc:  # pragma: no cover - depends on network failures
+                self._last_error = exc
+                print(f"Unexpected connection error: {exc}")
+
+            if self._received_messages > previous_messages:
+                backoff.reset()
+
+            delay = backoff.next_delay()
+            print(f"Reconnecting in {delay} seconds...")
+            time.sleep(delay)
+
+    def _on_open(self, ws: websocket.WebSocketApp) -> None:
+        print("Connected to Finnhub.")
+        for symbol in self.config.symbols:
+            ws.send(json.dumps({"type": "subscribe", "symbol": symbol}))
+            print(f"Subscribed to {symbol}")
+
+    def _on_message(self, ws: websocket.WebSocketApp, message: str) -> None:
+        self._received_messages += 1
+        try:
+            response: dict[str, Any] = json.loads(message)
+        except json.JSONDecodeError:
+            print(f"Invalid JSON received: {message}")
+            return
+
+        message_type = response.get("type")
+        if message_type == "ping":
+            return
+        if message_type != "trade":
+            print(f"Server message: {response}")
+            return
+
+        for raw_trade in response.get("data", []) or []:
+            trade = self._normalize_trade(raw_trade)
+            path = self.store.append_trade(trade)
+            print(
+                f"{trade['trade_timestamp_utc']} | {trade['symbol']:<8} | "
+                f"Price: {trade['price']} | Volume: {trade['volume']} | Stored: {path}"
+            )
+
+    def _on_error(self, ws: websocket.WebSocketApp, error: object) -> None:
+        self._last_error = error
+        print(f"WebSocket error: {error}")
+
+    def _on_close(
+        self,
+        ws: websocket.WebSocketApp,
+        close_status_code: int | None,
+        close_message: str | None,
+    ) -> None:
+        print(f"Connection closed. Code={close_status_code}, message={close_message}")
+
+    @staticmethod
+    def _normalize_trade(raw_trade: dict[str, Any]) -> dict[str, Any]:
+        timestamp_ms = raw_trade.get("t")
+        trade_timestamp_utc = (
+            timestamp_from_ms(timestamp_ms)
+            if isinstance(timestamp_ms, int)
+            else datetime.now(timezone.utc).isoformat()
+        )
+        return {
+            "source": "finnhub",
+            "symbol": raw_trade.get("s"),
+            "price": raw_trade.get("p"),
+            "volume": raw_trade.get("v", 0),
+            "conditions": raw_trade.get("c", []),
+            "finnhub_timestamp_ms": timestamp_ms,
+            "trade_timestamp_utc": trade_timestamp_utc,
+            "ingested_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
