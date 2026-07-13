@@ -1,2 +1,2 @@
-finnhub-python>=2.4.20
 python-dotenv>=1.0.0
+websocket-client>=1.8.0
