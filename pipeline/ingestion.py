@@ -65,6 +65,9 @@ class FinnhubRealtimeIngestion:
         self.error_store = error_store or JsonlErrorStore(config.error_output_dir)
         self._received_messages = 0
         self._last_error: object | None = None
+        self._last_trade_by_symbol: dict[str, datetime] = {}
+        self._idle_warning_by_symbol: dict[str, datetime] = {}
+        self._subscribed_at: datetime | None = None
 
     def run(self) -> None:
         """Run the websocket forever unless interrupted or failures persist."""
@@ -86,6 +89,7 @@ class FinnhubRealtimeIngestion:
         while True:
             previous_messages = self._received_messages
             self._last_error = None
+            self._subscribed_at = None
             ws = websocket.WebSocketApp(
                 websocket_url,
                 on_open=self._on_open,
@@ -121,9 +125,14 @@ class FinnhubRealtimeIngestion:
 
     def _on_open(self, ws: websocket.WebSocketApp) -> None:
         print("Connected to Finnhub.")
+        self._subscribed_at = datetime.now(timezone.utc)
         for symbol in self.config.symbols:
             ws.send(json.dumps({"type": "subscribe", "symbol": symbol}))
             print(f"Subscribed to {symbol}")
+        print(
+            "Waiting for provider trade messages. A symbol is stored only after "
+            "Finnhub sends at least one trade for that symbol."
+        )
 
     def _on_message(self, ws: websocket.WebSocketApp, message: str) -> None:
         self._received_messages += 1
@@ -140,6 +149,7 @@ class FinnhubRealtimeIngestion:
 
         message_type = response.get("type")
         if message_type == "ping":
+            self._warn_about_idle_symbols()
             return
         if message_type != "trade":
             path = self._persist_error(
@@ -148,14 +158,52 @@ class FinnhubRealtimeIngestion:
                 {"message": response},
             )
             print(f"Server message: {response} | Stored: {path}")
+            self._warn_about_idle_symbols()
             return
 
         for raw_trade in response.get("data", []) or []:
             trade = self._normalize_trade(raw_trade)
+            symbol = str(trade.get("symbol") or "UNKNOWN").upper()
+            self._last_trade_by_symbol[symbol] = datetime.now(timezone.utc)
             path = self.store.append_trade(trade)
             print(
                 f"{trade['trade_timestamp_utc']} | {trade['symbol']:<8} | "
                 f"Price: {trade['price']} | Volume: {trade['volume']} | Stored: {path}"
+            )
+        self._warn_about_idle_symbols()
+
+    def _warn_about_idle_symbols(self) -> None:
+        """Print periodic reminders for subscribed symbols without received trades."""
+
+        if self._subscribed_at is None:
+            return
+
+        now = datetime.now(timezone.utc)
+        threshold_seconds = self.config.idle_symbol_warning_seconds
+        idle_symbols: list[str] = []
+        for symbol in self.config.symbols:
+            last_trade_at = self._last_trade_by_symbol.get(symbol)
+            last_activity_at = last_trade_at or self._subscribed_at
+            idle_seconds = (now - last_activity_at).total_seconds()
+            if idle_seconds < threshold_seconds:
+                continue
+
+            last_warning_at = self._idle_warning_by_symbol.get(symbol)
+            if (
+                last_warning_at is not None
+                and (now - last_warning_at).total_seconds() < threshold_seconds
+            ):
+                continue
+
+            self._idle_warning_by_symbol[symbol] = now
+            idle_symbols.append(symbol)
+
+        if idle_symbols:
+            symbols = ", ".join(idle_symbols)
+            print(
+                f"No trades received for {symbols} in at least "
+                f"{threshold_seconds} seconds. Subscription remains active; "
+                "the provider has not sent trade events for those symbols yet."
             )
 
     def _on_error(self, ws: websocket.WebSocketApp, error: object) -> None:
