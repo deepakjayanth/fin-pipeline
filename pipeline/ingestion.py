@@ -10,7 +10,7 @@ from typing import Any
 from typing import TYPE_CHECKING
 
 from pipeline.config import IngestionConfig
-from pipeline.storage import JsonlTradeStore
+from pipeline.storage import JsonlErrorStore, JsonlTradeStore
 
 if TYPE_CHECKING:
     import websocket
@@ -54,9 +54,15 @@ def timestamp_from_ms(timestamp_ms: int) -> str:
 class FinnhubRealtimeIngestion:
     """Subscribe to Finnhub trades and persist normalized events."""
 
-    def __init__(self, config: IngestionConfig, store: JsonlTradeStore | None = None) -> None:
+    def __init__(
+        self,
+        config: IngestionConfig,
+        store: JsonlTradeStore | None = None,
+        error_store: JsonlErrorStore | None = None,
+    ) -> None:
         self.config = config
         self.store = store or JsonlTradeStore(config.output_dir)
+        self.error_store = error_store or JsonlErrorStore(config.error_output_dir)
         self._received_messages = 0
         self._last_error: object | None = None
 
@@ -99,6 +105,11 @@ class FinnhubRealtimeIngestion:
                 return
             except Exception as exc:  # pragma: no cover - depends on network failures
                 self._last_error = exc
+                self._persist_error(
+                    "connection_exception",
+                    "Unexpected connection error",
+                    {"error": str(exc)},
+                )
                 print(f"Unexpected connection error: {exc}")
 
             if self._received_messages > previous_messages:
@@ -119,6 +130,11 @@ class FinnhubRealtimeIngestion:
         try:
             response: dict[str, Any] = json.loads(message)
         except json.JSONDecodeError:
+            self._persist_error(
+                "invalid_json",
+                "Invalid JSON received",
+                {"raw_message": message},
+            )
             print(f"Invalid JSON received: {message}")
             return
 
@@ -126,7 +142,12 @@ class FinnhubRealtimeIngestion:
         if message_type == "ping":
             return
         if message_type != "trade":
-            print(f"Server message: {response}")
+            path = self._persist_error(
+                "server_message",
+                "Non-trade message received from Finnhub",
+                {"message": response},
+            )
+            print(f"Server message: {response} | Stored: {path}")
             return
 
         for raw_trade in response.get("data", []) or []:
@@ -139,7 +160,12 @@ class FinnhubRealtimeIngestion:
 
     def _on_error(self, ws: websocket.WebSocketApp, error: object) -> None:
         self._last_error = error
-        print(f"WebSocket error: {error}")
+        path = self._persist_error(
+            "websocket_error",
+            "WebSocket error",
+            {"error": str(error)},
+        )
+        print(f"WebSocket error: {error} | Stored: {path}")
 
     def _on_close(
         self,
@@ -147,7 +173,27 @@ class FinnhubRealtimeIngestion:
         close_status_code: int | None,
         close_message: str | None,
     ) -> None:
-        print(f"Connection closed. Code={close_status_code}, message={close_message}")
+        path = self._persist_error(
+            "connection_closed",
+            "WebSocket connection closed",
+            {"close_status_code": close_status_code, "close_message": close_message},
+        )
+        print(
+            f"Connection closed. Code={close_status_code}, "
+            f"message={close_message} | Stored: {path}"
+        )
+
+    def _persist_error(
+        self, event_type: str, message: str, details: dict[str, Any]
+    ) -> str:
+        error_record = {
+            "source": "finnhub",
+            "event_type": event_type,
+            "message": message,
+            "details": details,
+            "observed_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        return str(self.error_store.append_error(error_record))
 
     @staticmethod
     def _normalize_trade(raw_trade: dict[str, Any]) -> dict[str, Any]:

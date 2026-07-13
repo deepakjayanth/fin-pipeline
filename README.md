@@ -577,5 +577,17 @@ pipeline/
 ├── __init__.py           Pipeline package marker
 ├── config.py             Environment loading and ingestion configuration
 ├── ingestion.py          Finnhub websocket block and retry policy
-└── storage.py            Append-only JSONL trade store
+└── storage.py            Append-only JSONL trade and error stores
 ```
+
+## Finnhub Realtime Ingestion Error Persistence
+
+The realtime ingestion block persists non-trade Finnhub server messages, invalid JSON payloads, websocket errors, connection exceptions, and close events as JSON Lines records. This makes provider-side subscription or symbol errors reviewable after a long-running process exits.
+
+By default, error records are written below:
+
+```text
+data/raw/finnhub/errors/date=YYYY-MM-DD/event_type=<event_type>/errors.jsonl
+```
+
+Set `FINNHUB_ERROR_OUTPUT_DIR` in `env.txt` to override the destination. Each record includes the source, event type, human-readable message, details from the provider or websocket callback, and the UTC observation timestamp.
